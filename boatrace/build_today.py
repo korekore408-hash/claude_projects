@@ -725,6 +725,7 @@ def build_setsu_grids(out, regs_by_rid, base):
     start = (_dt.date.fromisoformat(dmin) - _dt.timedelta(days=9)).isoformat()
     # (会場コード, 'YYYYMMDD', 登番) -> [レースNo, 進入枠(艇番), 着順/状態, ST]
     idx = {}
+    venue_days = set()        # (会場コード,'YYYYMMDD') ＝ その会場が開催した日（今節の境界判定用）
     for kp in glob.glob("data/k*.csv"):
         m = re.search(r"k(\d{6})", kp)
         if not m:
@@ -739,6 +740,7 @@ def build_setsu_grids(out, regs_by_rid, base):
             if not reg:
                 continue
             code = VENUE_CODE.get(r.get("会場"), "00")
+            venue_days.add((code, ymd))
             try:
                 lane = int(r["艇番"])
                 race_no = int(r["レース"])
@@ -767,21 +769,28 @@ def build_setsu_grids(out, regs_by_rid, base):
         if not regs:
             continue
         rd = _dt.date.fromisoformat(o["d"])
-        day = o.get("day")
-        if day and day >= 2:
-            npast = day - 1
-        else:                                       # 日目不明時は『今節成績』の最長走数で代替
-            sk = o.get("sk") or []
-            npast = max((len(s or "") for s in sk), default=0)
-        if npast <= 0:                              # 初日1走目＝過去走なし
-            continue
-        npast = min(npast, 8)                       # 保険（週をまたぐ長期開催でも列を抑制）
         code = o["id"][:2]
+        day = o.get("day")                          # 公式B-fileがあれば日目（絶対ラベル用）。無ければNone。
+        # 今節の過去各日を特定する。公式B-file(出走表txt)が止まると o["day"]/o["sk"] が空になるため、
+        # B-fileに非依存で K-file の「この会場が連続開催した日」を遡って今節を決める（節の間は必ず
+        # 非開催日が入る＝連続開催日が今節。最大8日）。これで B-file 障害時もグリッドが出る。
+        series = []                                 # [(遡り日数k, 'YYYYMMDD'), ...] 新しい順
+        for k in range(1, 9):
+            ymd = (rd - _dt.timedelta(days=k)).strftime("%Y%m%d")
+            if (code, ymd) in venue_days:
+                series.append((k, ymd))
+            else:
+                break
+        if not series:                              # 今節の過去走が無い（初日など）
+            continue
+        series.reverse()                            # 古い順（初日→直近）
+        # ラベル: 公式B-fileの日目があり最古でも 日目>=1 に収まる時だけ絶対日目を使う。
+        # K連続日が B-file 日目より長い異常時は位置ベースにフォールバック（負の日目を出さない）。
+        use_abs = bool(day) and (day - series[0][0]) >= 1
         cols = []
-        for k in range(npast, 0, -1):               # 古い順（初日→直近）
-            d = rd - _dt.timedelta(days=k)
-            dn = (day - k) if day else (npast - k + 1)
-            cols.append(["初日" if dn == 1 else f"{dn}日目", d.strftime("%Y%m%d")])
+        for pos, (k, ymd) in enumerate(series, 1):  # pos=1 が最古＝初日
+            dn = (day - k) if use_abs else pos
+            cols.append(["初日" if dn == 1 else f"{dn}日目", ymd])
         rows, any_cell = [], False
         for w in range(6):
             reg = regs[w]
