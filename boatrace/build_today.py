@@ -1675,6 +1675,146 @@ def game_ledger_mix(rel, pred, model_map, hon_canon, payout, start_date,
             "from": (cur_mon + "-01") if cur_mon else start_date}
 
 
+def game_ledger_value2f(rel, pred, model_map, payout, start_date,
+                        daily_grant=100_000, base=None, topn=10,
+                        pick_rank=2, odds_lo=5.0, odds_hi=10.0):
+    """毎日10万円チャレンジ①（2026-12〜 妙味フィルタ版・ユーザー要望）:
+    各レースの2連複を予想確率で並べ、『#pick_rank 番人気ペア（既定=2番人気）を1点だけ』買う。
+    ただし、そのペアの<推定オッズ = 1/PL確率>が [odds_lo, odds_hi]（=5〜10倍）に入るレースに限定。
+    各日その候補を #pick_rank ペアの的中確率 p で降順に並べ、上位 topn(=10) レースへ毎日10万円を
+    均等配分（各≈1万円）＝1レース2連複1点。実配当(po[2]=2連複)で精算・フライングは返還。
+    ステートレス（毎ビルド再計算）・毎月リセット。base当日は結果待ち＝プレビューのみ。
+    ※履歴には実オッズが無いため推定オッズ(1/p)で『5〜10倍になりそう』を判定する。実オッズ(2f)が
+      蓄積したら実オッズ版へ差し替え可能。『N番人気』はモデルの2連複確率順（＝市場人気の代理）。"""
+    from collections import defaultdict
+    races = {}
+    for r in rel:
+        d = r["日付"]
+        if d < start_date:
+            continue
+        rid = r["race_id"]
+        try:
+            w = int(r["枠番"])
+        except (ValueError, TypeError):
+            continue
+        pr = pred.get((rid, r["枠番"]), {})
+        try:
+            fin = int(pr.get("finish_rank"))
+        except (TypeError, ValueError):
+            fin = None
+        rc = races.setdefault(rid, {"d": d, "v": r.get("会場", ""),
+                                    "no": int(r["レース"]), "b": {}})
+        rc["b"][w] = (model_map.get((rid, w)), fin)
+    by_date = defaultdict(list)
+    for rid, rc in races.items():
+        by_date[rc["d"]].append((rid, rc))
+
+    def cand_picks(day_races, need_settled):
+        """#pick_rank ペアの推定オッズが[odds_lo,odds_hi]のレースを抽出し、そのペアの的中確率で降順。
+        返り値 (rid, v, no, c2, p2, fins, settled)。"""
+        out = []
+        for rid, rc in day_races:
+            if len(rc["b"]) != 6:
+                continue
+            sv = [rc["b"][w][0] for w in range(1, 7)]
+            fins = [rc["b"][w][1] for w in range(1, 7)]
+            if any(x is None for x in sv):
+                continue
+            pairs = _pf_topk(sv, 15)                    # 2連複 全ペアを確率降順
+            if len(pairs) < pick_rank:
+                continue
+            c2 = pairs[pick_rank - 1]                    # #pick_rank 番人気ペア
+            p2 = _pf_prob(sv, c2)
+            if p2 <= 0:
+                continue
+            od = 1.0 / p2                                # 推定オッズ（実オッズが無い履歴での近似）
+            if not (odds_lo <= od <= odds_hi):
+                continue
+            settled = any(f == 1 for f in fins)
+            if need_settled and not settled:
+                continue
+            out.append((rid, rc["v"], rc["no"], c2, p2, fins, settled))
+        out.sort(key=lambda p: p[4], reverse=True)       # p2 降順＝妙味帯の中で当たりやすい順
+        return out[:topn]
+
+    def play_day(picks, budget):
+        nsel = len(picks)
+        if not nsel:
+            return 0.0, 0.0, 0, 0, []
+        per = budget / nsel
+        staked = returned = 0.0
+        nbet = nhit = 0
+        bets = []
+        for (rid, v, no, c2, p2, fins, _) in picks:
+            order = sorted([w for w in range(1, 7)
+                            if fins[w - 1] and fins[w - 1] >= 1],
+                           key=lambda w: fins[w - 1])
+            if not order or fins[order[0] - 1] != 1:
+                continue
+            fly = {w for w in range(1, 7) if not fins[w - 1]}
+            po = payout.get(rid, (0, 0, 0))
+            act2 = frozenset(order[:2]) if len(order) >= 2 else None
+            if act2 is None:
+                continue
+            y = round(per / 100) * 100                    # レース予算（¥100単位）を2連複1点に全額
+            refunded = any(w in fly for w in c2)
+            ch = (frozenset(c2) == act2) and not refunded
+            r_stake = 0.0 if refunded else y
+            r_ret = round((po[2] if len(po) > 2 else 0) * y / 100) if ch else 0.0
+            e2 = [["".join(str(w) for w in sorted(c2)), int(y), 1 if ch else 0]]
+            staked += r_stake
+            returned += r_ret
+            nbet += 1
+            nhit += 1 if ch else 0
+            bets.append({"v": v, "no": no,
+                         "res": "".join(str(w) for w in order[:3]),
+                         "e2": e2, "e3": [],
+                         "stake": round(r_stake), "ret": round(r_ret),
+                         "hit": 1 if ch else 0})
+        return staked, returned, nbet, nhit, bets
+
+    grant = float(daily_grant)
+    all_rows = []
+    for d in sorted(by_date):
+        if d == base:
+            continue
+        picks = cand_picks(by_date[d], True)
+        if not picks:
+            continue
+        staked, returned, nbet, nhit, bets = play_day(picks, grant)
+        if nbet == 0:
+            continue
+        all_rows.append({"d": d, "mon": d[:7], "n": len(picks), "nbet": nbet,
+                         "nhit": nhit, "budget": round(grant),
+                         "stake": round(staked), "ret": round(returned),
+                         "pl": round(returned - staked), "bets": bets})
+
+    cur_mon = (all_rows[-1]["mon"] if all_rows
+               else max((base[:7] if base else start_date[:7]), start_date[:7]))
+    rows = [r for r in all_rows if r["mon"] == cur_mon]
+    cum = peak = 0.0
+    for r in rows:
+        cum += r["pl"]
+        peak = max(peak, cum)
+        r["cum"] = round(cum)
+
+    pending = None
+    if base and base in by_date:
+        bp = cand_picks(by_date[base], False)
+        if bp:
+            pending = {"d": base, "n": len(bp), "budget": round(grant),
+                       "ids": [p[0] for p in bp]}
+
+    return {"grant": daily_grant, "days": len(rows), "pl": round(cum),
+            "peak": round(peak), "mon": cur_mon, "topn": topn, "band": "value2f",
+            "bet": "fuku", "npt": 1, "pick_rank": pick_rank,
+            "odds_lo": odds_lo, "odds_hi": odds_hi,
+            "staked": round(sum(r["stake"] for r in rows)),
+            "ret": round(sum(r["ret"] for r in rows)),
+            "rows": rows, "pending": pending,
+            "from": (cur_mon + "-01") if cur_mon else start_date}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pred", default="predict_win.csv")
@@ -1995,11 +2135,13 @@ def main():
     combo_api = combo_class_result(rel, pred, model_map, payout_all, args.stats_from, hon_canon)
 
     rsp = rival_terciles(pred, args.stats_from)
-    # 毎日10万円チャレンジ（2026-09〜新方式）: 本命確率×本命の堅さのミックス上位10レースに
-    # 毎日10万円を均等配分。穴帯版は廃止。全履歴からステートレスに毎回再計算（永続化不要）。
-    game = game_ledger_mix(rel, pred, model_map, hon_canon, payout_all,
-                           "2026-09-01", 100_000, base, 10, npt=1)   # ①=2連複1点勝負（ユーザー要望）
-    print(f"  毎日10万円チャレンジ①（ミックス上位10・2連複1点）: 累計損益 {'+' if game['pl']>=0 else ''}¥{game['pl']:,} "
+    # 毎日10万円チャレンジ①（2026-12〜 妙味フィルタ版・ユーザー要望）: 2番人気の2連複を1点、
+    # ただし推定オッズ(=1/PL確率)が5〜10倍のレースに絞り、各日その候補を的中確率で上位10レース厳選、
+    # 毎日10万円を均等配分（各≈1万円・2連複1点）。全履歴からステートレスに毎回再計算。
+    game = game_ledger_value2f(rel, pred, model_map, payout_all,
+                               "2026-09-01", 100_000, base, topn=10,
+                               pick_rank=2, odds_lo=5.0, odds_hi=10.0)
+    print(f"  毎日10万円チャレンジ①（2番人気2連複1点・推定オッズ5〜10倍・上位10）: 累計損益 {'+' if game['pl']>=0 else ''}¥{game['pl']:,} "
           f"（精算 {game['days']}日・払戻¥{game['ret']:,}/賭¥{game['staked']:,}）")
     # 第2弾＝ノーマル(標準)帯（0.45≤hon<0.65）のミックス上位10レースに毎日10万円。①より
     # 配当妙味のある中位レースで勝負。券種は3連単（ユーザー要望）。ステートレス再計算・毎月リセット。
@@ -3491,7 +3633,7 @@ function chalMarks(r){
   let s='';
   const g1=D.game&&D.game.pending, g2=D.game2&&D.game2.pending;
   if(g1&&g1.ids&&g1.ids.indexOf(r.id)>=0)
-    s+='<span class="chal c1" title="10万円チャレンジ①（本命確率×堅さ 上位'+((D.game.topn)||10)+'R）が本日この予算で投票予定">💰①</span>';
+    s+='<span class="chal c1" title="10万円チャレンジ①（2番人気の2連複・推定オッズ5〜10倍 上位'+((D.game.topn)||10)+'R）が本日この予算で投票予定">💰①</span>';
   if(g2&&g2.ids&&g2.ids.indexOf(r.id)>=0)
     s+='<span class="chal c2" title="10万円チャレンジ②（ノーマル/標準 上位'+((D.game2.topn)||10)+'R・3連単）が本日この予算で投票予定">💰②</span>';
   return s;
@@ -3670,10 +3812,10 @@ function statsView(){
   const PH=payoutHist();
   const RG=D.regime_api;
   let h=nav();
-  h+=gameView(D.game,{emoji:'💰①',name:'毎日10万円チャレンジ①（2連複1点）',
-    pick:'本命確率×堅さ 上位'+((D.game&&D.game.topn)||10)+'R・2連複1点',
-    selTxt:'当日の<b>全レース</b>を<b>本命確率（最有力艇の1着予想率）×本命の堅さ（本線2連複予想率）</b>のミックス指標＝√(本命確率×堅さ)で並べ、<b>上位'+((D.game&&D.game.topn)||10)+'レース</b>だけに',
-    buyTxt:'各レースの買い目は<b>2連複 1点（最有力ペアに全額）</b>＝レース予算（各≈1万円）を本命2連複1点に集中（旧・上位3点から1点勝負へ変更）。'});
+  h+=gameView(D.game,{emoji:'💰①',name:'毎日10万円チャレンジ①（2番人気・妙味)',
+    pick:'2番人気の2連複・推定オッズ5〜10倍・上位'+((D.game&&D.game.topn)||10)+'R',
+    selTxt:'当日の全レースの2連複を予想確率で並べ、<b>2番人気ペア</b>を対象に、その<b>推定オッズ（＝1÷予想確率）が5〜10倍</b>のレースだけへ絞り、<b>当たりやすい順（2番人気の的中確率が高い順）に上位'+((D.game&&D.game.topn)||10)+'レース</b>へ',
+    buyTxt:'各レースの買い目は<b>2番人気の2連複 1点</b>＝レース予算（各≈1万円）を2番人気ペア1点に集中（旧・本命上位から変更）。<b>“2番人気”はモデルの2連複確率順</b>（市場人気の代理）、<b>オッズは履歴では推定値（1÷確率）</b>で判定しています。'});
   h+=gameView(D.game2,{emoji:'💰②',name:'毎日10万円チャレンジ② ノーマル（3連単）',
     pick:'ノーマル(標準)帯から 上位'+((D.game2&&D.game2.topn)||10)+'R・3連単',
     selTxt:'当日の<b>ノーマル（標準）帯のレース（本線2連複予想率 45〜65％）</b>だけに絞り、その中の<b>本命確率×堅さ</b>のミックス指標＝√(本命確率×堅さ) <b>上位'+((D.game2&&D.game2.topn)||10)+'レース</b>に',
