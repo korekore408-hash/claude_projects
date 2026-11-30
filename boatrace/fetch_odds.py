@@ -3,12 +3,12 @@
 オッズ取得（Phase4: 期待値判定のための直前オッズ収集）
 -------------------------------------------------------------------------
 B/K-file(lzh) にはオッズが無いので、boatrace 公式サイトの「締切時オッズ」
-HTMLページから 2連単・3連単 のリアルタイム値を取得する。
+HTMLページから 2連単・2連複・3連単 のリアルタイム値を取得する。
 
 データ取得元（調査済み・2026-06 時点で取得可能を確認）:
   3連単: https://www.boatrace.jp/owpc/pc/race/odds3t?rno={R}&jcd={場:02d}&hd={YYYYMMDD}
   2連単: https://www.boatrace.jp/owpc/pc/race/odds2tf?rno={R}&jcd={場:02d}&hd={YYYYMMDD}
-         （2tf ページは先頭30セル=2連単, 残り15セル=2連複。2連単のみ使う）
+         （2tf ページは先頭30セル=2連単, 残り15セル=2連複。両方取得する）
 
 ページ内のオッズは class="oddsPoint" のセルに文書順で並ぶ:
   3連単=120セル, 2連単(2tf先頭)=30セル。
@@ -25,7 +25,8 @@ race_id は予測CSVと同形式: f"{jcd:02d}{YYYYMMDD}{rno:02d}" 例 0120250802
   py -3.13 fetch_odds.py --selftest      # パーサ単体検証（通信あり1レース）
 
 出力: data/odds/odds_YYYYMMDD.csv
-  列: race_id, bet_type(2t/3t), combo(例 1-2-3), odds(float), fetched_at
+  列: race_id, bet_type(2t/2f/3t), combo(例 1-2-3 / 2連複は a-b で a<b), odds(float), fetched_at
+  ※2連複は文書順の並び(QUIN_ORDER)を2連単ダッチングとの順位相関で検証し、合致した時だけ記録。
 """
 
 import os
@@ -34,6 +35,7 @@ import time
 import datetime
 import argparse
 import re
+from itertools import combinations
 
 import requests
 
@@ -45,6 +47,11 @@ URL_3T = "https://www.boatrace.jp/owpc/pc/race/odds3t?rno={r}&jcd={jcd}&hd={hd}"
 URL_2T = "https://www.boatrace.jp/owpc/pc/race/odds2tf?rno={r}&jcd={jcd}&hd={hd}"
 
 ODDS_RE = re.compile(r'oddsPoint[^>]*>\s*([0-9]+\.[0-9]+|[0-9]+|欠場|---|\-)\s*<')
+
+# 2連複(15点)の文書順→組（暫定＝組合せ昇順）。実ページの並びが違っても下流の
+# _quinella_sane() が2連単ダッチングとの順位相関で検証し、合わない時は2fを書かない
+# （＝誤割当を混入させない）。もし常に検証NGなら、この並びを実データに合わせて直す。
+QUIN_ORDER = list(combinations(range(1, 7), 2))   # (1,2),(1,3)...(5,6)
 
 
 # ============================================================
@@ -105,21 +112,68 @@ def fetch_trifecta(jcd: int, rno: int, hd: str):
     return out
 
 
-def fetch_exacta(jcd: int, rno: int, hd: str):
-    """2連単オッズ {(1,2): odds, ...}（最大30点）。2tfページ先頭30セルのみ。"""
+def fetch_2tf(jcd: int, rno: int, hd: str):
+    """2tfページを1回取得し (2連単 {(1,2):odds,..}最大30点, 2連複 {(1,2):odds,..}最大15点) を返す。
+    2連複は文書順の次15セル（先頭30=2連単の後）。取得不可なら ({}, {})。"""
     url = URL_2T.format(r=rno, jcd=f"{jcd:02d}", hd=hd)
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
     except requests.RequestException:
-        return {}
+        return {}, {}
     if res.status_code != 200:
-        return {}
+        return {}, {}
     pts = _extract_points(res.content.decode("utf-8", "replace"))
-    out = {}
+    exa = {}
     for p, v in enumerate(pts[:30]):
         if v is not None:
-            out[_exacta_combo(p)] = v
-    return out
+            exa[_exacta_combo(p)] = v
+    quin = {}
+    for p, v in enumerate(pts[30:45]):
+        if v is not None and p < len(QUIN_ORDER):
+            quin[QUIN_ORDER[p]] = v
+    return exa, quin
+
+
+def fetch_exacta(jcd: int, rno: int, hd: str):
+    """2連単オッズ {(1,2): odds, ...}（最大30点）。後方互換ラッパ（2tfを1回取得）。"""
+    return fetch_2tf(jcd, rno, hd)[0]
+
+
+def _rank(vals):
+    """値リスト→昇順の順位（平均順位でタイ処理）。順位相関用。"""
+    order = sorted(range(len(vals)), key=lambda i: vals[i])
+    rk = [0.0] * len(vals)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and vals[order[j + 1]] == vals[order[i]]:
+            j += 1
+        avg = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            rk[order[k]] = avg
+        i = j + 1
+    return rk
+
+
+def _quinella_sane(quin: dict, exa: dict, min_pairs=10, min_rho=0.85):
+    """パース順(QUIN_ORDER)が正しいかを2連単ダッチングとの順位相関で検証。
+    2連複オッズは「ペア人気」に、ダッチング 1/(1/O(a→b)+1/O(b→a)) も同じ人気に比例するため、
+    正しい割当なら順位相関 rho≈0.95+、誤割当(並び違い)なら rho≈0 になる。
+    rho≥min_rho の時だけ True（＝2fを書いてよい）。比較材料<min_pairs は判定不能→False(安全側)。"""
+    dutch = {}
+    for (a, b) in quin:
+        oa, ob = exa.get((a, b)), exa.get((b, a))
+        if oa and ob and oa > 0 and ob > 0:
+            dutch[(a, b)] = 1.0 / (1.0 / oa + 1.0 / ob)
+    common = [p for p in quin if p in dutch and quin[p] and quin[p] > 0]
+    if len(common) < min_pairs:
+        return False
+    qr = _rank([quin[p] for p in common])
+    dr = _rank([dutch[p] for p in common])
+    n = len(common)
+    d2 = sum((qr[i] - dr[i]) ** 2 for i in range(n))
+    rho = 1.0 - 6.0 * d2 / (n * (n * n - 1))
+    return rho >= min_rho
 
 
 # ============================================================
@@ -136,13 +190,20 @@ def self_test():
     ex = [_exacta_combo(p) for p in range(30)]
     assert len(set(ex)) == 30, "2連単マッピングに重複/欠落"
     assert ex[0] == (1, 2) and ex[6] == (1, 3), (ex[0], ex[6])
-    print("○ マッピング検証OK（3連単120 / 2連単30 一意網羅, 先頭一致）")
+    assert len(QUIN_ORDER) == 15 and len(set(QUIN_ORDER)) == 15, "2連複マッピングに重複/欠落"
+    assert all(a < b for a, b in QUIN_ORDER), "2連複は a<b で持つ"
+    print("○ マッピング検証OK（3連単120 / 2連単30 / 2連複15 一意網羅, 先頭一致）")
 
-    # 2) ライブ照合（桐生1R・実行日に発売があれば）
+    # 2) ライブ照合（桐生1R・実行日に発売があれば）。2連複は並び検証(rho)を表示。
     hd = datetime.date.today().strftime("%Y%m%d")
     tri = fetch_trifecta(1, 1, hd)
-    if tri:
-        print(f"○ ライブ取得OK 桐生1R 3連単 {len(tri)}点  例 1-2-3={tri.get((1,2,3))}")
+    time.sleep(WAIT_SECONDS)
+    exa, quin = fetch_2tf(1, 1, hd)
+    if tri or exa:
+        ok = quin and _quinella_sane(quin, exa)
+        print(f"○ ライブ取得OK 桐生1R 3連単{len(tri)} 2連単{len(exa)} 2連複{len(quin)}  "
+              f"例 1-2-3={tri.get((1,2,3))} / 2連複1-2={quin.get((1,2))}")
+        print(f"  2連複の並び検証（2連単ダッチングと順位相関）: {'OK＝記録する' if ok else 'NG＝未記録（QUIN_ORDER要調整）'}")
     else:
         print("（本日の桐生1Rは未発売/開催なし。マッピング検証のみ完了）")
 
@@ -155,12 +216,13 @@ def collect(hd: str, jcds, races, verbose=True):
     """指定場×レースのオッズを集めて行リストで返す。"""
     fetched_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rows = []
+    n_quin_ng = 0
     for jcd in jcds:
         got_any = False
         for rno in races:
             tri = fetch_trifecta(jcd, rno, hd)
             time.sleep(WAIT_SECONDS)
-            exa = fetch_exacta(jcd, rno, hd)
+            exa, quin = fetch_2tf(jcd, rno, hd)   # 1リクエストで2連単+2連複
             time.sleep(WAIT_SECONDS)
             race_id = f"{jcd:02d}{hd}{rno:02d}"
             for (a, b, c), o in tri.items():
@@ -171,14 +233,26 @@ def collect(hd: str, jcds, races, verbose=True):
                 rows.append({"race_id": race_id, "bet_type": "2t",
                              "combo": f"{a}-{b}", "odds": o,
                              "fetched_at": fetched_at})
+            # 2連複は「並び検証OK（2連単ダッチングと順位相関）」の時だけ書く＝誤割当を混入させない
+            quin_ok = quin and _quinella_sane(quin, exa)
+            if quin_ok:
+                for (a, b), o in quin.items():
+                    rows.append({"race_id": race_id, "bet_type": "2f",
+                                 "combo": f"{a}-{b}", "odds": o,
+                                 "fetched_at": fetched_at})
+            elif quin:
+                n_quin_ng += 1
             if tri or exa:
                 got_any = True
                 if verbose:
-                    print(f"  jcd{jcd:02d} {rno:2d}R: 3連単{len(tri)} 2連単{len(exa)}")
+                    print(f"  jcd{jcd:02d} {rno:2d}R: 3連単{len(tri)} 2連単{len(exa)} "
+                          f"2連複{len(quin) if quin_ok else 0}{'' if quin_ok else '(並び検証NG)'}")
             elif rno == 1 and not got_any:
                 if verbose:
                     print(f"  jcd{jcd:02d}: 発売なし → skip")
                 break        # R1が空なら未開催場とみなしてスキップ
+    if n_quin_ng and verbose:
+        print(f"※ 2連複は {n_quin_ng} レースで並び検証NG＝未記録（QUIN_ORDER が実ページと不一致の可能性）")
     return rows
 
 
@@ -199,7 +273,7 @@ def parse_races(spec: str):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="boatrace 公式から2連単/3連単オッズを取得")
+    ap = argparse.ArgumentParser(description="boatrace 公式から2連単/2連複/3連単オッズを取得")
     ap.add_argument("--date", default=datetime.date.today().strftime("%Y-%m-%d"),
                     help="対象日 YYYY-MM-DD（既定=今日）")
     ap.add_argument("--jcd", nargs="*", type=int, default=list(range(1, 25)),
@@ -218,8 +292,11 @@ def main():
     rows = collect(hd, args.jcd, races)
     out = save(rows, hd)
     n_races = len({r["race_id"] for r in rows})
+    from collections import Counter
+    bt = Counter(r["bet_type"] for r in rows)
     print("=" * 60)
-    print(f"○ 保存: {out}  （{n_races}レース / {len(rows)}行）")
+    print(f"○ 保存: {out}  （{n_races}レース / {len(rows)}行： "
+          f"3連単{bt.get('3t', 0)} 2連単{bt.get('2t', 0)} 2連複{bt.get('2f', 0)}）")
 
 
 if __name__ == "__main__":
