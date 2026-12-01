@@ -723,7 +723,8 @@ def build_setsu_grids(out, regs_by_rid, base):
     import datetime as _dt
     dmin = min(o["d"] for o in out)
     start = (_dt.date.fromisoformat(dmin) - _dt.timedelta(days=9)).isoformat()
-    # (会場コード, 'YYYYMMDD', 登番) -> [レースNo, 進入枠(艇番), 着順/状態, ST]
+    # (会場コード, 'YYYYMMDD', 登番) -> [[レースNo, 進入枠(艇番), 着順/状態, ST], ...]
+    # 1日に複数走（基本2走）するため list で全走を保持（レースNo昇順）。
     idx = {}
     venue_days = set()        # (会場コード,'YYYYMMDD') ＝ その会場が開催した日（今節の境界判定用）
     for kp in glob.glob("data/k*.csv"):
@@ -761,8 +762,10 @@ def build_setsu_grids(out, regs_by_rid, base):
             else:
                 res = status[:1] if status else "・"
             st_v = to_float(r.get("スタートタイミング"))
-            idx[(code, ymd, reg)] = [race_no, lane, res,
-                                     (round(st_v, 2) if st_v is not None else None)]
+            idx.setdefault((code, ymd, reg), []).append(
+                [race_no, lane, res, (round(st_v, 2) if st_v is not None else None)])
+    for cells in idx.values():                  # その日の複数走をレースNo昇順に
+        cells.sort(key=lambda c: c[0])
     n = 0
     for o in out:
         regs = regs_by_rid.get(o["id"])
@@ -796,10 +799,10 @@ def build_setsu_grids(out, regs_by_rid, base):
             reg = regs[w]
             cells = []
             for _lab, ymd in cols:
-                c = idx.get((code, ymd, reg)) if reg else None
+                c = idx.get((code, ymd, reg)) if reg else None   # その日の全走(list) or None
                 if c:
                     any_cell = True
-                cells.append(c)
+                cells.append(c or [])                            # 各日 = レースのlist（空=未走）
             rows.append(cells)
         if any_cell:
             o["skg"] = {"d": cols, "r": rows}
@@ -2505,8 +2508,10 @@ HTML = r"""<!DOCTYPE html>
   table.sg thead th{background:#172032;color:#9fb3d6;font-weight:600;white-space:nowrap}
   table.sg th.sgw,table.sg td.sgw{position:sticky;left:0;z-index:1;min-width:30px;background:#141a26}
   table.sg thead th.sgw{background:#172032;z-index:2}
-  .sgcell{min-width:48px;vertical-align:middle;line-height:1.3}
-  .sgempty{color:#4b5563}
+  .sgcell{min-width:48px;vertical-align:top;line-height:1.3;padding:3px 6px}
+  .sgcell .sggame{padding:3px 0}
+  .sgcell .sggame+.sggame{border-top:1px dashed #2a3852;margin-top:1px}
+  .sgempty{color:#4b5563;vertical-align:middle}
   .sgrace{display:inline-block;min-width:26px;padding:1px 4px;border-radius:4px;font-size:11px;font-weight:800;font-variant-numeric:tabular-nums;border:0.5px solid rgba(0,0,0,.25)}
   .sgst{display:block;font-size:11px;color:#9aa3b2;font-variant-numeric:tabular-nums;margin-top:1px}
   .sgres{display:block;font-size:11px;font-weight:700;margin-top:1px}
@@ -4017,17 +4022,21 @@ function setsuGrid(r){
     h+='<tr><td class="sgw">'+chip(w+1,'mc')+'</td>';
     const row=g.r[w]||[];
     for(let k=0;k<g.d.length;k++){
-      const c=row[k];
-      if(!c){h+='<td class="sgcell sgempty">–</td>';continue;}
-      const race=c[0],lane=c[1],res=c[2],st=c[3];
-      const lc=LC[lane]||['#2a3852','#e6ecf5'];
-      const fin=/^[1-6]$/.test(res);
-      const rcls=res==='1'?'sgr1':res==='2'?'sgr2':res==='3'?'sgr3':fin?'sgr46':'sgrx';
-      h+='<td class="sgcell">'
-        +'<span class="sgrace" style="background:'+lc[0]+';color:'+lc[1]+'">'+race+'R</span>'
-        +'<span class="sgst">'+(res==='F'?'F':stf(st))+'</span>'
-        +'<span class="sgres '+rcls+'">'+(fin?res+'着':res)+'</span>'
-        +'</td>';
+      const cs=row[k]||[];                         // その日の全走（基本2走）
+      if(!cs.length){h+='<td class="sgcell sgempty">–</td>';continue;}
+      let inner='';
+      for(const c of cs){
+        const race=c[0],lane=c[1],res=c[2],st=c[3];
+        const lc=LC[lane]||['#2a3852','#e6ecf5'];
+        const fin=/^[1-6]$/.test(res);
+        const rcls=res==='1'?'sgr1':res==='2'?'sgr2':res==='3'?'sgr3':fin?'sgr46':'sgrx';
+        inner+='<div class="sggame">'
+          +'<span class="sgrace" style="background:'+lc[0]+';color:'+lc[1]+'">'+race+'R</span>'
+          +'<span class="sgst">'+(res==='F'?'F':stf(st))+'</span>'
+          +'<span class="sgres '+rcls+'">'+(fin?res+'着':res)+'</span>'
+          +'</div>';
+      }
+      h+='<td class="sgcell">'+inner+'</td>';
     }
     h+='</tr>';
   }
