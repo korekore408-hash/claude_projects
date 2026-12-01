@@ -2508,9 +2508,9 @@ HTML = r"""<!DOCTYPE html>
   table.sg thead th{background:#172032;color:#9fb3d6;font-weight:600;white-space:nowrap}
   table.sg th.sgw,table.sg td.sgw{position:sticky;left:0;z-index:1;min-width:30px;background:#141a26}
   table.sg thead th.sgw{background:#172032;z-index:2}
-  .sgcell{min-width:48px;vertical-align:top;line-height:1.3;padding:3px 6px}
-  .sgcell .sggame{padding:3px 0}
-  .sgcell .sggame+.sggame{border-top:1px dashed #2a3852;margin-top:1px}
+  .sgcell{min-width:48px;vertical-align:middle;line-height:1.3;padding:3px 4px;white-space:nowrap}
+  .sgcell .sggame{display:inline-block;vertical-align:top;padding:0 5px}
+  .sgcell .sggame+.sggame{border-left:1px dashed #2a3852}
   .sgempty{color:#4b5563;vertical-align:middle}
   .sgrace{display:inline-block;min-width:26px;padding:1px 4px;border-radius:4px;font-size:11px;font-weight:800;font-variant-numeric:tabular-nums;border:0.5px solid rgba(0,0,0,.25)}
   .sgst{display:block;font-size:11px;color:#9aa3b2;font-variant-numeric:tabular-nums;margin-top:1px}
