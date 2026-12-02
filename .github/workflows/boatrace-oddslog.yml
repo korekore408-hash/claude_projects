@@ -1,0 +1,90 @@
+name: boatrace-oddslog
+
+# Cloudflare Worker(worker/odds_logger.js)が貯めたオッズ時系列(KV)を /export で取り出し、
+# data/odds_log/oddslog_YYYYMMDD.csv に保存 → 確定オッズ data/odds/odds_YYYYMMDD.csv に変換して commit。
+#
+# なぜ Worker 経由か:
+#   公式サイト www.boatrace.jp は 2026-11 中旬以降 GitHub Actions ランナー(データセンターIP)を
+#   遮断しており、fetch_odds.py の直接取得が全場0件になった（展示も同時に全滅）。一方 Cloudflare
+#   網からの取得（アプリの functions/api/odds.js）は生きているため、同じ Cloudflare 上の Worker で
+#   締切前後のオッズをKVに蓄積し、このジョブが workers.dev(非遮断) から回収する。
+#
+# セットアップ（1回だけ・worker/odds_logger.js 冒頭のコメント参照）:
+#   1. Cloudflare に Worker をデプロイ（KV: BR_ODDS, Cron: */5 * * * *, Secret: EXPORT_TOKEN）
+#   2. このリポジトリの Settings → Secrets and variables → Actions に登録:
+#        ODDS_WORKER_BASE  = https://<worker名>.<account>.workers.dev   （末尾スラッシュ無し）
+#        ODDS_EXPORT_TOKEN = Worker に設定した EXPORT_TOKEN と同じ文字列
+#   未設定の間、このジョブは何もせず正常終了する（inert）。
+
+on:
+  schedule:
+    - cron: '37 13 * * *'    # 13:37 UTC = 22:37 JST（当日のナイター終了後・Workerのログ(〜21時JST)が出揃う）
+    - cron: '12 16 * * *'    # 16:12 UTC = 翌01:12 JST（取り逃し保険・KVは当日分を保持）
+  workflow_dispatch:
+    inputs:
+      date:
+        description: '回収対象日 YYYY-MM-DD（空＝当日＋前日）。'
+        required: false
+        default: ''
+
+concurrency:
+  group: boatrace-oddslog
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  oddslog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TZ: Asia/Tokyo
+      ODDS_WORKER_BASE: ${{ secrets.ODDS_WORKER_BASE }}
+      ODDS_EXPORT_TOKEN: ${{ secrets.ODDS_EXPORT_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: install deps
+        run: pip install requests
+
+      - name: harvest worker odds log → confirmed odds csv
+        working-directory: boatrace
+        run: |
+          BASE="$ODDS_WORKER_BASE"; TOKEN="$ODDS_EXPORT_TOKEN"
+          if [ -z "$BASE" ] || [ -z "$TOKEN" ]; then
+            echo "Worker未設定（ODDS_WORKER_BASE / ODDS_EXPORT_TOKEN secrets が空）。"
+            echo "worker/odds_logger.js をデプロイして上記 secrets を登録すると収集を開始します。"
+            exit 0
+          fi
+          BASE="${BASE%/}"
+          # 回収対象日: 手動指定があればその1日、無ければ当日＋前日（冪等・取り逃し埋め）
+          if [ -n "${{ github.event.inputs.date }}" ]; then
+            DATES="$(date -d "${{ github.event.inputs.date }}" +%Y%m%d)"
+          else
+            DATES="$(date +%Y%m%d) $(date -d '1 day ago' +%Y%m%d)"
+          fi
+          for ymd in $DATES; do
+            echo "== harvest $ymd =="
+            python fetch_oddslog.py --base "$BASE" --token "$TOKEN" --date "$ymd" || { echo "export失敗 $ymd (続行)"; continue; }
+            python oddslog_to_odds.py --date "$ymd" || echo "変換失敗 $ymd (続行)"
+          done
+
+      - name: commit & push
+        run: |
+          git config user.name  "boatrace-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add boatrace/data/odds_log boatrace/data/odds
+          if git diff --cached --quiet; then
+            echo "no changes"; exit 0
+          fi
+          git commit -m "chore(boatrace): oddslog harvest $(date +%Y-%m-%d)"
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash origin master && git push origin master && exit 0
+            echo "push race, retry $i"; sleep 5
+          done
+          echo "push failed after retries"; exit 1
