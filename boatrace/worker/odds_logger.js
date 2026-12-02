@@ -18,10 +18,12 @@
 // 容量目安: 1日 ≒ 150snapshot × ~8R × 2.5KB ≒ 3MB。TTL90日で自動削除（KV無料枠1GBに余裕）。
 // 書込は 5分毎に1キー（≦288/日 ＜ 無料枠1000/日）。夜間(JST 21時〜翌8時)は即終了。
 
-const PROGRAMS_URL = "https://boatraceopenapi.github.io/programs/v2/today.json";
+// 番組表（締切時刻＝ログ対象レースの判定に使う）。旧 programs/v2 は Deprecated のため
+// 新 api/v1 に更新（構造: programs.stadiums.{場}.races.{R}.{stadium_number,race_number,closed_at}）。
+const PROGRAMS_URL = "https://boatraceopenapi.github.io/api/v1/today.json";
 const URL_2T = "https://www.boatrace.jp/owpc/pc/race/odds2tf?rno={r}&jcd={jcd}&hd={hd}";
 const URL_3T = "https://www.boatrace.jp/owpc/pc/race/odds3t?rno={r}&jcd={jcd}&hd={hd}";
-const UA = { "User-Agent": "Mozilla/5.0 (odds-logger)" };
+const UA = { "User-Agent": "Mozilla/5.0 (boatrace-study-script)" };   // functions/api/odds.js と同じ（Cloudflare経由で疎通確認済み）
 const WINDOW_BEFORE = 30;   // 締切何分前からログするか
 const WINDOW_AFTER = 2;     // 締切後何分までログするか（最終オッズ確保）
 const MAX_RACES = 18;       // 1tickの取得上限（無料枠サブリクエスト50の保険）
@@ -104,14 +106,22 @@ export default {
       pj = await res.json();
     } catch (e) { return; }
     const targets = [];
-    for (const p of pj.programs || []) {
-      // race_date は "2026-07-07" 形式 → 数字だけにして比較
-      if (String(p.race_date || "").replace(/\D/g, "") !== String(now.ymd)) continue;
-      const cm = closeMin(p.race_closed_at);
-      if (cm == null) continue;
-      if (now.min >= cm - WINDOW_BEFORE && now.min <= cm + WINDOW_AFTER) {
-        targets.push({ jcd: +p.race_stadium_number, rno: +p.race_number, cm });
-        if (targets.length >= MAX_RACES) break;
+    const stadiums = (pj.programs && pj.programs.stadiums) || {};
+    const ymd = String(now.ymd);                                   // "20261202"
+    const ymdDash = ymd.slice(0, 4) + "-" + ymd.slice(4, 6) + "-" + ymd.slice(6, 8);
+    outer:
+    for (const sk of Object.keys(stadiums)) {
+      const races = (stadiums[sk] && stadiums[sk].races) || {};
+      for (const rk of Object.keys(races)) {
+        const p = races[rk] || {};
+        // closed_at は "2026-12-02 15:21:00"。当日分のみ・締切HH:MMを分換算してウィンドウ判定。
+        if (!String(p.closed_at || "").startsWith(ymdDash)) continue;
+        const cm = closeMin(p.closed_at);
+        if (cm == null) continue;
+        if (now.min >= cm - WINDOW_BEFORE && now.min <= cm + WINDOW_AFTER) {
+          targets.push({ jcd: +p.stadium_number, rno: +p.race_number, cm });
+          if (targets.length >= MAX_RACES) break outer;
+        }
       }
     }
     if (!targets.length) return;

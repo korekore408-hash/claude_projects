@@ -35,7 +35,6 @@ import time
 import datetime
 import argparse
 import re
-from itertools import combinations
 
 import requests
 
@@ -48,10 +47,11 @@ URL_2T = "https://www.boatrace.jp/owpc/pc/race/odds2tf?rno={r}&jcd={jcd}&hd={hd}
 
 ODDS_RE = re.compile(r'oddsPoint[^>]*>\s*([0-9]+\.[0-9]+|[0-9]+|欠場|---|\-)\s*<')
 
-# 2連複(15点)の文書順→組（暫定＝組合せ昇順）。実ページの並びが違っても下流の
-# _quinella_sane() が2連単ダッチングとの順位相関で検証し、合わない時は2fを書かない
-# （＝誤割当を混入させない）。もし常に検証NGなら、この並びを実データに合わせて直す。
-QUIN_ORDER = list(combinations(range(1, 7), 2))   # (1,2),(1,3)...(5,6)
+# 2連複(15点)の文書順→組。実ページは三角順 [1-2,1-3,2-3,1-4,2-4,3-4,...,5-6]
+# （行=大きい方の艇・列=小さい方）。functions/api/odds.js parseQuinella と同一で、
+# 実HTML3場で構造検証済み。下流の _quinella_sane() が2連単ダッチングとの順位相関で
+# 二重チェックし、万一並びが違えば2fを書かない（＝誤割当を混入させない）。
+QUIN_ORDER = [(a, b) for b in range(2, 7) for a in range(1, b)]   # 1-2,1-3,2-3,1-4,...
 
 
 # ============================================================
