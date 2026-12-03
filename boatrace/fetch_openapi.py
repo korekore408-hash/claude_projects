@@ -40,6 +40,10 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (boatrace-study-script)"}
 
 # grade_number → 表示グレード（codes.md: 1SG 2G1 3G2 4G3 5一般 6PG1。旧programs/v2とは別採番）。
 _GRADE_NUM = {1: "SG", 2: "G1", 3: "G2", 4: "G3", 5: "一般", 6: "PG1"}
+# weather_number → 天候名 / 交換部品 number → 略称（codes.md）。build_today exView がこの文字列を表示。
+_WEATHER_NUM = {1: "晴", 2: "曇り", 3: "雨", 4: "雪", 5: "霧", 6: "台風", 99: "その他"}
+_PART_NUM = {1: "ピストン", 2: "リング", 3: "電気", 4: "キャブ", 5: "シリンダ",
+             6: "シャフト", 7: "ギヤ", 8: "キャリボ"}
 
 # フィードは GitHub Pages 静的配信で、たまに一瞬 空/未更新 を返す。その1回で
 # 締切時刻が全消えするのを防ぐため、取得を数回リトライ（指数バックオフ）する。
@@ -215,6 +219,62 @@ def fetch_flying(date_str=None):
                     arr[i] = None
         if any(v is not None for v in arr):
             out[p["race_id"]] = arr
+    return out
+
+
+def fetch_previews(date_str=None):
+    """api/v1 の preview(直前情報=展示) を race_id -> ex dict に変換。展示未実施レースは載せない。
+    ex = {time:[6], tilt:[6], course:[6], st:[6], parts:[[略称..] or None ×6],
+          weather:{tenki, winddir, wind, wave, temp, stabilizer}}
+      ＝ fetch_before.parse_beforeinfo と同形式で、build_today の展示パネル(exView)がそのまま描画。
+    枠番(entry_number 1..6)順に 0..5 へ格納。展示タイムが1艇も無いレースは展示前＝載せない。
+    公式 www.boatrace.jp のブロック時でも、GitHub Actions から展示を日次ビルドに焼き込める。"""
+    out = {}
+    day = _day_json(date_str)
+    if not day:
+        return out
+    for race in _iter_races(day):
+        pv = race.get("preview") or {}
+        rl = _racers_list(pv)
+        if not rl:
+            continue
+        time_, tilt = [None] * 6, [None] * 6
+        course, st, parts = [None] * 6, [None] * 6, [None] * 6
+        any_t = False
+        for r in rl:
+            try:
+                i = int(r.get("entry_number")) - 1
+            except (TypeError, ValueError):
+                continue
+            if not 0 <= i < 6:
+                continue
+            et = r.get("exhibition_time")
+            if et is not None:
+                time_[i] = et
+                any_t = True
+            tilt[i] = r.get("tilt_adjustment")
+            course[i] = r.get("course_number")
+            st[i] = r.get("start_timing")
+            names = [_PART_NUM.get(p.get("number"), str(p.get("number")))
+                     for p in (r.get("parts") or []) if (p or {}).get("number") is not None]
+            parts[i] = names or None
+        if not any_t:
+            continue                                   # 展示タイムが1艇も無い＝展示前（載せない）
+        try:
+            rid = f"{int(race['stadium_number']):02d}{str(race.get('date') or '').replace('-', '')}{int(race['race_number']):02d}"
+        except (KeyError, ValueError, TypeError):
+            continue
+        out[rid] = {
+            "time": time_, "tilt": tilt, "course": course, "st": st, "parts": parts,
+            "weather": {
+                "tenki": _WEATHER_NUM.get(pv.get("weather_number")),
+                "winddir": pv.get("wind_direction_number"),
+                "wind": pv.get("wind_speed"),
+                "wave": pv.get("wave_height"),
+                "temp": pv.get("air_temperature"),
+                "stabilizer": None,                    # 安定板使用の有無はフィードに無い
+            },
+        }
     return out
 
 
