@@ -4,9 +4,10 @@
 -------------------------------------------------------------------------
 公式の番組表(B-file, LZH)が主データ。本モジュールはその「保険」と「発走時刻」用。
 
-取得元: https://boatraceopenapi.github.io/programs/v2/today.json
-  当日の全場×全レースを JSON で配信（艇番・登番・各種勝率・締切時刻など）。
-  ※ 主データ(歴史的結果K・出走表B)は公式LZHのまま。ここは置換しない。
+取得元: https://boatraceopenapi.github.io/api/v1/{YYYY}/{YYYYMMDD}.json（当日は today.json）
+  旧 programs/v2・results/v2 は 2026-12 に Deprecated → 配信停止（12-02で凍結し「更新が止まる」
+  障害が発生）したため、統合フィード api/v1 に移行。1日1ファイルに 出走表/直前/結果/払戻を内包。
+  ※ 主データ(歴史的結果K・出走表B)は公式LZHのまま。ここは置換しない（欠落日の保険）。
 
 用途:
   1. fetch_start_times(): race_id -> "HH:MM"（締切＝発走予定時刻）。
@@ -30,58 +31,121 @@ import time
 
 import requests
 
-URL = "https://boatraceopenapi.github.io/programs/v2/today.json"
+# 新 api/v1（統合フィード）。当日は today.json（約10分間隔で更新）、過去日は確定ファイル。
+# 1ファイルに programs.stadiums.{場}.races.{R}.{stadium_number,race_number,date,closed_at,
+#   grade_number,day_number,racers:{<枠>:{...}},preview:{...},result:{...}} を内包。
+API_TODAY_URL = "https://boatraceopenapi.github.io/api/v1/today.json"
+API_DAY_URL = "https://boatraceopenapi.github.io/api/v1/{y}/{ymd}.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (boatrace-study-script)"}
 
-# OpenAPI の race_grade_number → 表示グレード（B-file/公式と概ね対応）。
-_GRADE_NUM = {1: "SG", 2: "G1", 3: "G2", 4: "一般"}
+# grade_number → 表示グレード（codes.md: 1SG 2G1 3G2 4G3 5一般 6PG1。旧programs/v2とは別採番）。
+_GRADE_NUM = {1: "SG", 2: "G1", 3: "G2", 4: "G3", 5: "一般", 6: "PG1"}
 
 # フィードは GitHub Pages 静的配信で、たまに一瞬 空/未更新 を返す。その1回で
 # 締切時刻が全消えするのを防ぐため、取得を数回リトライ（指数バックオフ）する。
 _MAX_TRIES = 4
 _BACKOFF = (2, 4, 8)   # 秒
 
+_DAY_CACHE = {}        # date_str('' or YYYYMMDD) -> その日のJSON全体（1プロセス内メモ・重複取得回避）
 
-def _fetch_feed():
-    """today.json 全体の programs リストを返す。通信失敗・非200・JSON不正・空応答は
-    リトライし、全試行だめなら []（呼び出し側は公式Bにフォールバック＝サイトは止めない）。"""
-    last = "?"
+
+def _today_ymd():
+    return datetime.date.today().strftime("%Y%m%d")
+
+
+def _day_json(date_str=None):
+    """api/v1 の「その日1ファイル」を取得して dict を返す。失敗/未配信(404)は None。
+    date_str 省略/今日JST は today.json（更新中）、過去日は {YYYY}/{YYYYMMDD}.json（確定）。
+    1プロセス内でメモ（同日を programs/results 等が何度も参照するため）。"""
+    key = date_str or ""
+    if key in _DAY_CACHE:
+        return _DAY_CACHE[key]
+    url = (API_TODAY_URL if (not date_str or date_str == _today_ymd())
+           else API_DAY_URL.format(y=date_str[:4], ymd=date_str))
+    last, result = "?", None
     for i in range(_MAX_TRIES):
         try:
-            res = requests.get(URL, headers=HEADERS, timeout=30)
+            res = requests.get(url, headers=HEADERS, timeout=30)
         except requests.RequestException as e:
             last = f"通信失敗 {type(e).__name__}"
         else:
+            if res.status_code == 404:
+                last = "HTTP 404（未配信日）"; break        # その日は無い＝即終了（リトライ不要）
             if res.status_code != 200:
                 last = f"HTTP {res.status_code}"
             else:
                 try:
-                    progs = res.json().get("programs", [])
+                    j = res.json()
                 except ValueError:
                     last = "JSON parse 失敗"
                 else:
-                    if progs:               # 中身あり＝成功
-                        return progs
-                    last = "programs 空"
+                    if ((j.get("programs") or {}).get("stadiums")):
+                        result = j; break
+                    last = "stadiums 空"
         if i < _MAX_TRIES - 1:
             time.sleep(_BACKOFF[min(i, len(_BACKOFF) - 1)])
-    print(f"  [fetch_openapi] today.json 取得できず（{_MAX_TRIES}回試行）: {last}")
-    return []
+    if result is None and not last.startswith("HTTP 404"):
+        print(f"  [fetch_openapi] api/v1 取得できず（{_MAX_TRIES}回試行）: {last}")
+    _DAY_CACHE[key] = result
+    return result
+
+
+def _iter_races(day):
+    """day JSON から各レースの生dict（stadium_number/race_number/closed_at/racers/preview/result…）を列挙。"""
+    for sv in (((day or {}).get("programs") or {}).get("stadiums") or {}).values():
+        for race in ((sv or {}).get("races") or {}).values():
+            if race:
+                yield race
+
+
+def _racers_list(obj):
+    """racers（枠番キーのオブジェクト）を entry_number 昇順の list に。無ければ []。"""
+    out = list(((obj or {}).get("racers") or {}).values())
+    out.sort(key=lambda r: (r.get("entry_number") is None, r.get("entry_number") or 0))
+    return out
 
 
 def _raw(date_str=None):
-    """today.json を取得して programs リストを返す。失敗時 []。date_str(YYYYMMDD) 指定時は絞り込み。
-    date_str 指定で0件のときは、フィードが別日を配信している可能性を警告表示（時刻全消えの診断用）。"""
-    progs = _fetch_feed()
-    if not progs or not date_str:
-        return progs
-    ymd = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
-    sel = [p for p in progs if p.get("race_date") == ymd]
-    if not sel:
-        feed_dates = sorted({p.get("race_date") for p in progs})
-        print(f"  [fetch_openapi] 要求日 {ymd} の programs が0件。"
-              f"フィード配信日={feed_dates}（発走時刻が付きません）")
-    return sel
+    """api/v1 を旧 programs/v2 互換の「当日出走表 list」に変換して返す。失敗/未配信は []。
+    各要素は旧フラット形式（race_stadium_number, race_number, race_date, race_closed_at,
+    race_grade_number, race_day_number, boats:[{racer_*}]）＝下流(fetch_programs等)は無改修で動く。"""
+    day = _day_json(date_str)
+    if not day:
+        if date_str:
+            print(f"  [fetch_openapi] 要求日 {date_str} の api/v1 が未配信/空（発走時刻が付きません）")
+        return []
+    out = []
+    for race in _iter_races(day):
+        boats = []
+        for r in _racers_list(race):
+            boats.append({
+                "racer_boat_number": r.get("entry_number"),
+                "racer_number": r.get("number"),
+                "racer_name": r.get("name", ""),
+                "racer_class_number": r.get("rank_number"),
+                "racer_age": r.get("age"),
+                "racer_weight": r.get("weight"),
+                "racer_national_top_1_percent": r.get("national_win_rate"),
+                "racer_national_top_2_percent": r.get("national_top_2_percent"),
+                "racer_local_top_1_percent": r.get("local_win_rate"),
+                "racer_local_top_2_percent": r.get("local_top_2_percent"),
+                "racer_assigned_motor_number": r.get("motor_number"),
+                "racer_assigned_motor_top_2_percent": r.get("motor_top_2_percent"),
+                "racer_assigned_boat_number": r.get("boat_number"),
+                "racer_assigned_boat_top_2_percent": r.get("boat_top_2_percent"),
+                "racer_flying_count": r.get("flying_count"),
+                "racer_late_count": r.get("late_count"),
+            })
+        out.append({
+            "race_stadium_number": race.get("stadium_number"),
+            "race_number": race.get("race_number"),
+            "race_date": race.get("date"),
+            "race_closed_at": race.get("closed_at"),
+            "race_grade_number": race.get("grade_number"),
+            "race_day_number": race.get("day_number"),      # 日目（旧フィードには無かった）
+            "boats": boats,
+        })
+    return out
 
 
 def fetch_programs(date_str=None):
@@ -269,35 +333,48 @@ KFILE_COLUMNS = [
 # race_technique_number → 決まり手(和名)。公式の決まり手コード。
 _TECH_NUM_TO_KM = {1: "逃げ", 2: "差し", 3: "まくり", 4: "まくり差し", 5: "抜き", 6: "恵まれ"}
 
-_RESULTS_URL_TMPL = "https://boatraceopenapi.github.io/results/v2/{y}/{ymd}.json"
-_RESULTS_TODAY_URL = "https://boatraceopenapi.github.io/results/v2/today.json"
-
-
 def _fetch_results(date_str, today_ymd=None):
-    """results フィードの results リストを返す（失敗は []、未配信日は 404→[]）。
-    date_str==今日 なら today.json（確定前の途中状態）、過去日は日付別ファイル(確定)。"""
-    url = (_RESULTS_TODAY_URL if (today_ymd and date_str == today_ymd)
-           else _RESULTS_URL_TMPL.format(y=date_str[:4], ymd=date_str))
-    last = "?"
-    for i in range(_MAX_TRIES):
-        try:
-            res = requests.get(url, headers=HEADERS, timeout=30)
-        except requests.RequestException as e:
-            last = f"通信失敗 {type(e).__name__}"
-        else:
-            if res.status_code != 200:
-                last = f"HTTP {res.status_code}"      # 未配信日は404
-                if res.status_code == 404:
-                    return []                          # その日は無い＝即終了（リトライ不要）
-            else:
-                try:
-                    return res.json().get("results", [])   # 空でもそのまま（中止日など）
-                except ValueError:
-                    last = "JSON parse 失敗"
-        if i < _MAX_TRIES - 1:
-            time.sleep(_BACKOFF[min(i, len(_BACKOFF) - 1)])
-    print(f"  [kfile-fallback] results 取得できず {date_str}: {last}")
-    return []
+    """api/v1 の各レース result を旧 results/v2 互換の list に変換（失敗/未配信/未確定は []）。
+    各要素: {race_stadium_number, race_number, race_technique_number, race_wind, race_wave,
+             payouts:{賭式:[{combination, payout}]},
+             boats:[{racer_boat_number, racer_number, racer_name, racer_place_number,
+                     racer_start_timing, racer_course_number}]}。
+    today_ymd は旧シグネチャ互換のため受けるが、当日判定は _day_json が内部で行う。"""
+    day = _day_json(date_str)
+    if not day:
+        return []
+    out = []
+    for race in _iter_races(day):
+        res = race.get("result") or {}
+        rl = _racers_list(res)
+        if not rl:
+            continue                                   # まだ結果なし（レース前）
+        payouts = {}
+        for key, arr in (res.get("payouts") or {}).items():
+            lst = [{"combination": e.get("combination", ""), "payout": e.get("amount")}
+                   for e in (arr or [])]
+            if lst:
+                payouts[key] = lst                     # amount→payout 名で旧 comb_pay 互換
+        boats = []
+        for r in rl:
+            boats.append({
+                "racer_boat_number": r.get("entry_number"),
+                "racer_number": r.get("number"),
+                "racer_name": r.get("name", ""),
+                "racer_place_number": r.get("place_number"),
+                "racer_start_timing": r.get("start_timing"),
+                "racer_course_number": r.get("course_number"),
+            })
+        out.append({
+            "race_stadium_number": race.get("stadium_number"),
+            "race_number": race.get("race_number"),
+            "race_technique_number": res.get("technique_number"),
+            "race_wind": res.get("wind_speed"),
+            "race_wave": res.get("wave_height"),
+            "payouts": payouts,
+            "boats": boats,
+        })
+    return out
 
 
 def results_rows_for_kfile(date_str, today_ymd=None):
