@@ -1949,16 +1949,32 @@ def main():
     # 当日の「持ちフライング」（F数）: 非公式OpenAPI programs から race_id→[F×6]（艇番順）。
     # 選手が現在保有する事故点（期内・次のFで即帰郷/斡旋停止のリスク）＝今節フライングとは別物。
     # 当日のみ（フィードは当日配信）。取得不可でもサイトは止めない（fh 無し＝バッジ非表示）。
-    fh_map = {}
     try:
         import fetch_openapi
-        fh_map = fetch_openapi.fetch_flying(base.replace("-", ""))
-        if fh_map:
-            print(f"  持ちフライング(F数): OpenAPIから {len(fh_map)}レース")
     except Exception as e:
-        print(f"  持ちフライング取得スキップ: {e}")
+        fetch_openapi = None
+        print(f"  fetch_openapi import 失敗（持ちフライング/展示スキップ）: {e}")
+    fh_map = {}
+    if fetch_openapi is not None:
+        try:
+            fh_map = fetch_openapi.fetch_flying(base.replace("-", ""))
+            if fh_map:
+                print(f"  持ちフライング(F数): OpenAPIから {len(fh_map)}レース")
+        except Exception as e:
+            print(f"  持ちフライング取得スキップ: {e}")
+    # 当日(base)の展示（直前情報）を OpenAPI api/v1 preview から焼き込む。公式 www.boatrace.jp は
+    # GitHub Actions を遮断しているが、api/v1 は Cloudflare同様に配信が生きているため、ビルド時点で
+    # 展示が済んだレースは日次ビルドに反映できる（展示前のレースは載らず、ライブ更新で後から付与）。
+    live_ex = {}
+    if fetch_openapi is not None:
+        try:
+            live_ex = fetch_openapi.fetch_previews(base.replace("-", ""))
+            if live_ex:
+                print(f"  展示(直前情報): OpenAPI api/v1 から {len(live_ex)}レース焼き込み")
+        except Exception as e:
+            print(f"  展示取得スキップ: {e}")
     # 過去日の展示（当日ライブ表示と同じ betScore 再ランクに使う）。before(展示ST込み)優先・
-    # K-file展示タイムで補完。当日(base)は朝ビルド時点で展示が無いのでクライアントがライブ付与。
+    # K-file展示タイムで補完。当日(base)は api/v1 preview を焼き込み、ライブ更新でさらに最新化。
     tenji_k = load_tenji_k(keep)
     before_ex = load_before_ex(keep)
     mk_map = makuri_rates()                          # 登番→まくり率（根拠タグ用）
@@ -2016,11 +2032,11 @@ def main():
         ab = [round((api_map.get((rid, w)) or 0) * 1000) for w in range(1, 7)]
         # 過去日の展示を焼き込む（当日は None＝クライアントがライブ付与）。これにより betScore が
         # 過去日でも tenjiPred(展示反映後)を使い、当日ライブ表示と買い目・投資・回収が一致する。
-        ex_obj = build_ex_for(rid, before_ex, tenji_k) if rc["d"] != base else None
+        ex_obj = build_ex_for(rid, before_ex, tenji_k) if rc["d"] != base else live_ex.get(rid)
         out.append({"id": rid, "d": rc["d"], "c": rc["c"], "v": rc["v"],
                     "no": rc["no"], "mz": rc["mz"],
                     "ab": ab,
-                    "ex": ex_obj,                    # 過去日の展示 {time:[6],st:[6]}（無ければnull）
+                    "ex": ex_obj,                    # 展示: 当日=api/v1 preview(全項目)／過去日={time,st}（無ければnull）
                     # 選手の持ちフライング [F×6]（艇番順・当日のみ）。今節フライング(sk)とは別。
                     "fh": (fh_map.get(rid) if rc["d"] == base else None),
                     "fs": rc["fs"], "cm": cm, "km": km, "cause": cause,
