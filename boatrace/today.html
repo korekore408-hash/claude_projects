@@ -2179,10 +2179,12 @@ function tenjiSweep(){
 // results フィード(boatraceopenapi)も実測2〜4時間おきで確定直後に間に合わないため、
 // 締切を過ぎた未確定レースだけ公式 raceresult を直接取得（確定後≤数分で反映）。
 // applyUpd と同じく着順/決まり手/配当を D.races へ入れる。サーバ側120秒キャッシュ。
-const resLast={};                                     // race_id → 最終取得エポックms（2分スロットル）
+const resLast={};                                     // race_id → 最終取得エポックms（40秒スロットル）
 function resultFetch(r){
   const now=Date.now();
-  if(resLast[r.id]&&now-resLast[r.id]<120000)return Promise.resolve(false);
+  // 結果は確定直後に速く反映したいので40秒スロットル（締切後の高頻度更新と噛み合わせる）。
+  // 未確定(null)はサーバ側キャッシュされず毎回公式へ行くが、1レースあたり≤40秒間隔＝人の閲覧と同程度。
+  if(resLast[r.id]&&now-resLast[r.id]<40000)return Promise.resolve(false);
   resLast[r.id]=now;
   const q='jcd='+r.id.slice(0,2)+'&rno='+(+r.id.slice(10,12))+'&hd='+r.id.slice(2,10);
   return fetch('/api/result?'+q,{cache:'no-store'}).then(x=>{if(!x.ok)throw 0;return x.json();})
@@ -2413,9 +2415,23 @@ if(location.protocol==='file:'){
   // 前日/前々日の結果を日付別 OpenAPI ファイルから後追い補完＝サマリーの前日/前々日列を復活
   // （公式K-file欠落で焼き込み結果が無い日を埋める）。非ブロッキング＝初期表示は邪魔しない。
   loadPastResults().then(nb=>{ if(nb)render(); }).catch(()=>{});
-  // 開いたまま展示公表を待てるよう、3分ごとに自動再取得（previews＋update.json＋公式直取り）。
-  // 変化があった時だけ再描画するので、表示を邪魔しない。タブ非表示中はスキップ。
-  setInterval(()=>{ if(!document.hidden)autoRefresh(); }, 180000);
+  // 開いたまま展示公表・結果確定を待てるよう自動再取得（previews＋update.json＋公式直取り）。
+  // 変化があった時だけ再描画するので表示を邪魔しない。タブ非表示中はスキップ。
+  //  ・通常は3分間隔（無負荷）。
+  //  ・締切直前〜締切後の未確定レースがある間だけ45秒間隔に上げ、結果を確定後すぐ反映する
+  //    （固定3分だと「レースは終わったのに着順がなかなか出ない」体感になるため）。
+  //  アクティブなレースが無くなれば自動で3分へ戻る＝結果待ちの時間帯だけ高頻度・それ以外は無負荷。
+  function refreshIntervalMs(){
+    const active=D.races.some(r=>{
+      if(r.d!==D.base||hasResult(r))return false;        // 当日・未確定のみ
+      const mn=raceMin(r);                               // 締切までの分（＋=締切前／−=締切後）
+      return mn!=null&&mn<=1&&mn>=-15;                   // 締切1分前〜締切後15分＝結果が出る時間帯
+    });
+    return active?45000:180000;
+  }
+  (function loopRefresh(){
+    setTimeout(()=>{ if(!document.hidden)autoRefresh(); loopRefresh(); }, refreshIntervalMs());
+  })();
   // スマホでタブ/アプリに戻った瞬間も即時再取得（3分間隔を待たない）。
   document.addEventListener('visibilitychange',()=>{ if(!document.hidden)autoRefresh(); });
 }
