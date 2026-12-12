@@ -4347,6 +4347,7 @@ function raceMin(r){                                  // 締切までの分（r.
   return (new Date(now.getFullYear(),now.getMonth(),now.getDate(),+m[1],+m[2])-now)/60000;
 }
 function hasResult(r){return r.b.some(b=>b&&b[2]===1);}
+function hasPayout(r){return !!(r.po&&(r.po[1]!=null||(r.po.length>2&&r.po[2]!=null)));}  // 表示する配当（3連単=po[1]／2連複=po[2]）が入っているか
 function tenjiFetch(r){
   const now=Date.now();
   if(tenjiLast[r.id]&&now-tenjiLast[r.id]<120000)return Promise.resolve(false);
@@ -4375,10 +4376,12 @@ function tenjiSweep(){
 // results フィード(boatraceopenapi)も実測2〜4時間おきで確定直後に間に合わないため、
 // 締切を過ぎた未確定レースだけ公式 raceresult を直接取得（確定後≤数分で反映）。
 // applyUpd と同じく着順/決まり手/配当を D.races へ入れる。サーバ側120秒キャッシュ。
-const resLast={};                                     // race_id → 最終取得エポックms（2分スロットル）
+const resLast={};                                     // race_id → 最終取得エポックms（40秒スロットル）
 function resultFetch(r){
   const now=Date.now();
-  if(resLast[r.id]&&now-resLast[r.id]<120000)return Promise.resolve(false);
+  // 結果は確定直後に速く反映したいので40秒スロットル（締切後の高頻度更新と噛み合わせる）。
+  // 未確定(null)はサーバ側キャッシュされず毎回公式へ行くが、1レースあたり≤40秒間隔＝人の閲覧と同程度。
+  if(resLast[r.id]&&now-resLast[r.id]<40000)return Promise.resolve(false);
   resLast[r.id]=now;
   const q='jcd='+r.id.slice(0,2)+'&rno='+(+r.id.slice(10,12))+'&hd='+r.id.slice(2,10);
   return fetch('/api/result?'+q,{cache:'no-store'}).then(x=>{if(!x.ok)throw 0;return x.json();})
@@ -4392,17 +4395,20 @@ function resultFetch(r){
     })
     .catch(()=>false);                                // 失敗は update.json にフォールバック
 }
-// 締切後2分〜締切後90分・未確定の当日レース（＋詳細表示中）を直取り。確定したら以後スキップ。
+// 締切後2分〜90分・結果（着順＋配当）が未確定の当日レースを直取り。公式は着順を先に、
+// 配当を数分後に確定することがあるため、配当が入るまで取得を続ける（着順だけで打ち切らない
+// ＝「的中なのに配当−」のまま固定されるのを防ぐ）。着順も配当も揃えば以後スキップ。
 function resultSweep(){
   if(!IS_CLOUD)return Promise.resolve(false);         // /api/result はクラウドのみ
   const targets=[];
   D.races.forEach(r=>{
-    if(r.d!==D.base||hasResult(r))return;
+    if(r.d!==D.base)return;
+    if(hasResult(r)&&hasPayout(r))return;             // 着順も配当も揃ったら以後取得しない
     const mn=raceMin(r); if(mn==null)return;
-    if(mn<=-2&&mn>=-90)targets.push(r);               // 締切2分後〜90分後（大幅遅延も拾う）
+    if(mn<=-2&&mn>=-90)targets.push(r);               // 締切2分後〜90分後（着順→配当の確定待ちを拾い続ける）
   });
   if(sel!=null){const r=dayRaces()[sel]; const mn=r?raceMin(r):null;
-    if(r&&r.d===D.base&&!hasResult(r)&&mn!=null&&mn<=-2&&targets.indexOf(r)<0)targets.push(r);}
+    if(r&&r.d===D.base&&!(hasResult(r)&&hasPayout(r))&&mn!=null&&mn<=-2&&targets.indexOf(r)<0)targets.push(r);}
   if(!targets.length)return Promise.resolve(false);
   return Promise.all(targets.map(resultFetch)).then(a=>a.some(x=>x));
 }
@@ -4572,7 +4578,7 @@ function render(){
     const _nx=document.querySelector('.pnav.next'); if(_nx&&!_nx.disabled)_nx.onclick=()=>{sel++;render();};
     // 詳細を開いたら、そのレースを公式から即取得（締切後は結果・締切前は展示。2分スロットル）。
     const dr=dayRaces()[sel];
-    if(IS_CLOUD&&dr&&dr.d===D.base&&!hasResult(dr)){
+    if(IS_CLOUD&&dr&&dr.d===D.base&&!(hasResult(dr)&&hasPayout(dr))){
       const mn=raceMin(dr), fn=(mn!=null&&mn<=-2)?resultFetch:tenjiFetch;
       fn(dr).then(ch=>{ if(ch&&sel!=null&&dayRaces()[sel]===dr)rerenderKeepScroll(); });
       // 鉄板は実オッズも即取得（見送り判定）。締切後は不要。
@@ -4609,9 +4615,24 @@ if(location.protocol==='file:'){
   // 前日/前々日の結果を日付別 OpenAPI ファイルから後追い補完＝サマリーの前日/前々日列を復活
   // （公式K-file欠落で焼き込み結果が無い日を埋める）。非ブロッキング＝初期表示は邪魔しない。
   loadPastResults().then(nb=>{ if(nb)render(); }).catch(()=>{});
-  // 開いたまま展示公表を待てるよう、3分ごとに自動再取得（previews＋update.json＋公式直取り）。
-  // 変化があった時だけ再描画するので、表示を邪魔しない。タブ非表示中はスキップ。
-  setInterval(()=>{ if(!document.hidden)autoRefresh(); }, 180000);
+  // 開いたまま展示公表・結果確定を待てるよう自動再取得（previews＋update.json＋公式直取り）。
+  // 変化があった時だけ再描画するので表示を邪魔しない。タブ非表示中はスキップ。
+  //  ・通常は3分間隔（無負荷）。
+  //  ・締切直前〜締切後15分で「着順も配当も未確定」のレースがある間だけ45秒間隔に上げ、
+  //    結果・配当を確定後すぐ反映する（固定3分だと「終わったのに着順・配当が出ない」体感になる）。
+  //  アクティブなレースが無くなれば自動で3分へ戻る＝結果待ちの時間帯だけ高頻度・それ以外は無負荷。
+  function refreshIntervalMs(){
+    const active=D.races.some(r=>{
+      if(r.d!==D.base)return false;
+      if(hasResult(r)&&hasPayout(r))return false;        // 着順も配当も揃ったレースは対象外
+      const mn=raceMin(r);                               // 締切までの分（＋=締切前／−=締切後）
+      return mn!=null&&mn<=1&&mn>=-15;                   // 締切1分前〜締切後15分＝結果・配当が出る時間帯
+    });
+    return active?45000:180000;
+  }
+  (function loopRefresh(){
+    setTimeout(()=>{ if(!document.hidden)autoRefresh(); loopRefresh(); }, refreshIntervalMs());
+  })();
   // スマホでタブ/アプリに戻った瞬間も即時再取得（3分間隔を待たない）。
   document.addEventListener('visibilitychange',()=>{ if(!document.hidden)autoRefresh(); });
 }
