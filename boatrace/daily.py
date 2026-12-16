@@ -151,6 +151,14 @@ def main():
     if today == datetime.date.today():
         run_optional(["fetch_openapi.py", "--kfile-backfill",
                       "--end", prev.strftime("%Y%m%d"), "--days", "35"])
+    # 2d. B-file（出走表）修復: 過去日の出走表が結果(K-file)と食い違う日を、api/v1 の日付別
+    #     (確定)ファイルから再生成して直す。日跨ぎ直後(JST 0時台)のビルドが today.json 未更新の
+    #     まま前日の番組を当日ファイルに焼いてしまい、以後固定化して「前日/前々日の開催場・内容が
+    #     不一致」になる不具合の後始末（_raw の日付ガードで新規発生は停止済み・一致日は温存＝冪等）。
+    #     結果(K)は日付別 results 由来で日ずれしない正解表なので、照合して誤り日だけを直せる。
+    if today == datetime.date.today():
+        run_optional(["fetch_openapi.py", "--bfile-heal",
+                      "--end", prev.strftime("%Y%m%d"), "--days", "7"])
     # 3. 特徴量（全期間 as-of 再計算）
     run(["features_player_history.py"])
     # 当日の気象は「後で反映する」方針＝中立化（未反映）。場の荒れ度は構造的なので残す。

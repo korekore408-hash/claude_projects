@@ -388,6 +388,83 @@ def write_bfile_fallback(date_str, force=False):
     return len(rows)
 
 
+def _bfile_roster(yymmdd):
+    """data/b{yymmdd}.csv（出走表）→ {(会場,レース,艇番): 登番}。無ければ None。"""
+    import csv
+    import os
+    path = f"data/b{yymmdd}.csv"
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    out = {}
+    try:
+        with open(path, encoding="cp932", errors="replace") as f:
+            for r in csv.DictReader(f):
+                out[(r.get("会場"), r.get("レース"), r.get("艇番"))] = r.get("登番")
+    except OSError:
+        return None
+    return out
+
+
+def _kfile_roster(yymmdd):
+    """data/k{yymmdd}.csv（結果＝実際に出走した艇の正解表）→ {(会場,レース,艇番): 登番}。無ければ None。"""
+    import csv
+    import os
+    path = f"data/k{yymmdd}.csv"
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    out = {}
+    try:
+        with open(path, encoding="cp932", errors="replace") as f:
+            for r in csv.DictReader(f):
+                reg = r.get("登番")
+                if reg:
+                    out[(r.get("会場"), r.get("レース"), r.get("艇番"))] = reg
+    except OSError:
+        return None
+    return out
+
+
+def heal_bfiles(end_ymd=None, days=7):
+    """過去日の B-file(出走表) が K-file(結果)の実ロスターと食い違う日を検出し、api/v1 の
+    日付別ファイルから正しい出走表を再生成して修復する。
+
+    背景: 日跨ぎ直後（JST 0時〜フィード更新まで）に当日ビルドが走ると、当時は today.json が
+    まだ前日を配信しており、前日の番組が b{当日}.csv として焼かれることがあった（write_bfile_fallback
+    は既存ファイルをスキップするため、以後その誤りが固定＝前日/前々日の開催場・内容が不一致に）。
+    _raw の日付ガードで新規発生は止まるが、既に焼かれた誤りファイルはこの修復で後始末する。
+
+    判定: 結果(K-file)は日付別 results 由来で日ずれしない正解表。出走表と結果のロスター一致率が
+    低い日だけ、api/v1 の日付別(確定)ファイルから出走表を再生成（force 上書き）。一致する日・結果が
+    無い日・api/v1 が空の日は触らない（＝正しい日を壊さない・冪等）。戻り値: 修復した日数。"""
+    end = (datetime.date(int(end_ymd[:4]), int(end_ymd[4:6]), int(end_ymd[6:8]))
+           if end_ymd else datetime.date.today() - datetime.timedelta(days=1))
+    healed = 0
+    for i in range(days):
+        d = (end - datetime.timedelta(days=i)).strftime("%Y%m%d")
+        yymmdd = d[2:4] + d[4:6] + d[6:8]
+        kros = _kfile_roster(yymmdd)
+        if not kros:
+            continue                               # 正解(結果)が無い日は判定不能＝触らない
+        bros = _bfile_roster(yymmdd)
+        if bros:
+            keys = set(bros) & set(kros)
+            if keys:
+                match = sum(1 for x in keys if bros[x] == kros[x])
+                if match >= len(keys) * 0.8:
+                    continue                       # 8割以上一致＝出走表と結果が同じ選手＝正しい日
+        # B-file 欠落 or 結果と不一致（別日の番組が焼かれている）→ 日付別 api/v1 から正しく再生成
+        before = bros
+        r = write_bfile_fallback(d, force=True)    # 過去日は _day_json が日付別(確定)ファイルを使う
+        if r:
+            after = _bfile_roster(yymmdd)
+            if after and after != before:
+                healed += 1
+                print(f"  [bfile-heal] {yymmdd}: 出走表が結果と不一致 → api/v1 日付別から修復 ({r}行)")
+    if healed:
+        print(f"  [bfile-heal] 修復 {healed}日")
+    return healed
+
+
 # ================================================================
 # K-file（競走成績）フォールバック: 公式K(結果LZH)欠落日を OpenAPI results で補完
 # ================================================================
@@ -684,10 +761,13 @@ if __name__ == "__main__":
                     help="公式K-fileが無い日、OpenAPI results から data/k{yymmdd}.csv を生成（既存は温存）")
     ap.add_argument("--kfile-backfill", action="store_true",
                     help="--end から --days 日さかのぼり、K-CSV が無い日を OpenAPI results で補完")
+    ap.add_argument("--bfile-heal", action="store_true",
+                    help="--end から --days 日さかのぼり、出走表B-fileが結果K-fileと食い違う日を"
+                         "api/v1 日付別から再生成して修復（日跨ぎ取り違えの後始末・一致日は温存）")
     ap.add_argument("--end", default=None,
-                    help="--kfile-backfill の終端日 YYYYMMDD（既定=昨日）")
+                    help="--kfile-backfill / --bfile-heal の終端日 YYYYMMDD（既定=昨日）")
     ap.add_argument("--days", type=int, default=35,
-                    help="--kfile-backfill でさかのぼる日数（既定35）")
+                    help="--kfile-backfill / --bfile-heal でさかのぼる日数（既定35／healは7推奨）")
     ap.add_argument("--force", action="store_true",
                     help="--bfile-fallback/--kfile-fallback 時、既存CSVがあっても上書きする")
     args = ap.parse_args()
@@ -704,6 +784,10 @@ if __name__ == "__main__":
         end = (args.end.replace("-", "") if args.end
                else (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y%m%d"))
         backfill_kfiles(end, days=args.days, force=args.force)
+    elif getattr(args, "bfile_heal", False):
+        end = (args.end.replace("-", "") if args.end
+               else (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y%m%d"))
+        heal_bfiles(end, days=args.days)
     elif getattr(args, "kfile_fallback", False):
         write_kfile_fallback(d, force=args.force,
                              today_ymd=datetime.date.today().strftime("%Y%m%d"))
