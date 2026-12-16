@@ -118,8 +118,17 @@ def _raw(date_str=None):
         if date_str:
             print(f"  [fetch_openapi] 要求日 {date_str} の api/v1 が未配信/空（発走時刻が付きません）")
         return []
+    # today.json は日跨ぎ直後（JST 0時〜フィード更新まで）にまだ「前日」を配信していることがある。
+    # 要求日を明示した場合は、実データの日付が一致するレースだけを採用し、前日のレースを要求日の
+    # 出走表に取り違える「日ずれ（前日の番組を当日として焼く）」を防ぐ。未配信なら [] を返し、
+    # build_today は直近のデータ実在日へ安全フォールバックする（＝幽霊日付・内容不一致を作らない）。
+    want = date_str.replace("-", "") if date_str else None
     out = []
     for race in _iter_races(day):
+        if want:
+            rd = str(race.get("date") or "").replace("-", "")
+            if rd and rd != want:
+                continue
         boats = []
         for r in _racers_list(race):
             boats.append({
