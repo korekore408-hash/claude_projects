@@ -15,3 +15,5 @@ predict_win_oos.csv
 corr_data.json
 ana_taikou_roi.json
 exval_flag_log.csv
+# ラボ(別系統)の中間JSON（build_lab.py が再生成・lab.html に埋込済）。lab.html のみ追跡。
+data/lab/lab_data.json

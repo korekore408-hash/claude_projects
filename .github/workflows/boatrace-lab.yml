@@ -1,0 +1,51 @@
+name: boatrace-lab
+
+# 別系統「ラボ」(lab.html) のビルド。本番(boatrace-daily / today.html)とは完全に独立。
+# コミット済みデータ（predict_win_history.csv ＋ data/k*.csv）だけで動く純stdlibスクリプト。
+# 展示反映モデル・風×コース/水面(潮汐の素地)の集計・インタラクティブ・バックテスタを再生成し、
+# 自己完結の lab.html（データ埋込み）だけを commit する。中間JSONは .gitignore 済み。
+#
+# モデルや集計は日次でほぼ変わらないため、頻度は週1（＋手動）に抑えてリポジトリ肥大を避ける。
+# 本番パイプラインには一切触れないので、ここが失敗しても today.html には影響しない。
+on:
+  schedule:
+    - cron: '37 20 * * 0'   # 20:37 UTC 日曜 = 翌05:37 JST 月曜（週1・正時/混雑帯回避）
+  workflow_dispatch:         # 手動実行も可
+
+concurrency:
+  group: boatrace-lab
+  cancel-in-progress: false
+
+permissions:
+  contents: write            # lab.html を push するため
+
+jobs:
+  build-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: build lab.html
+        working-directory: boatrace
+        run: python -I build_lab.py
+
+      - name: commit & push lab.html
+        run: |
+          git config user.name  "boatrace-bot"
+          git config user.email "actions@users.noreply.github.com"
+          # lab.html のみ追跡（data/lab/lab_data.json は .gitignore 済み＝埋込済みのため不要）。
+          git add boatrace/lab.html
+          if git diff --cached --quiet; then
+            echo "no changes"; exit 0
+          fi
+          git commit -m "chore(boatrace): lab build $(date -u +%Y-%m-%d)"
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash origin master && git push origin master && exit 0
+            echo "push race, retry $i"; sleep 5
+          done
+          echo "push failed after retries"; exit 1
