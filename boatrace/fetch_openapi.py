@@ -648,6 +648,81 @@ def backfill_kfiles(end_ymd, days=35, force=False):
     return n_days, n_rows
 
 
+def _kfile_rows(yymmdd):
+    """data/k{yymmdd}.csv を行dictのリストで読む（cp932）。無ければ None。"""
+    import csv
+    import os
+    path = f"data/k{yymmdd}.csv"
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    try:
+        with open(path, encoding="cp932", errors="replace") as f:
+            return list(csv.DictReader(f))
+    except OSError:
+        return None
+
+
+def _races_with_finish(rows):
+    """行リスト → 1着(着順=='1')が存在する (会場,レース) の集合。"""
+    out = set()
+    for r in rows:
+        if str(r.get("着順") or "").strip() == "1":
+            out.add((r.get("会場"), str(r.get("レース"))))
+    return out
+
+
+def heal_kfiles(end_ymd=None, days=7):
+    """過去日の K-file(結果) に『結果が空のまま固定された』レースを検出し、api/v1 の日付別
+    (確定)ファイルから当該レースだけ結果を埋め直して修復する。
+
+    背景: K-file 生成時にまだ発走前/未確定だった開催場は status=K0・着順空の“空の器”行で
+    書かれ、write_kfile_fallback は既存ファイル(非空)をスキップするため以後その空が固定される
+    （例: 前々日の三国だけ着順・配当が出ない＝アプリで更新できない）。クライアントの過去日
+    フォールバックは凍結フィードなので自己修復もできない。これをサーバ側で後始末する。
+
+    判定: api/v1 日付別結果で 1着が存在するレースのうち、今の K-file に 1着が無いレースだけを
+    api/v1 由来の行で置換する。既に結果のあるレース・api/v1 にも結果が無いレース(真の中止)は
+    触らない＝正しいデータを壊さない・冪等。戻り値: 修復した日数。"""
+    import csv
+    import os
+    end = (datetime.date(int(end_ymd[:4]), int(end_ymd[4:6]), int(end_ymd[6:8]))
+           if end_ymd else datetime.date.today() - datetime.timedelta(days=1))
+    healed = 0
+    for i in range(days):
+        d = (end - datetime.timedelta(days=i)).strftime("%Y%m%d")
+        yymmdd = d[2:4] + d[4:6] + d[6:8]
+        cur = _kfile_rows(yymmdd)
+        if cur is None:
+            continue                                   # K-file 自体が無い日は backfill 側の管轄
+        have = _races_with_finish(cur)
+        api_rows = results_rows_for_kfile(d)           # 過去日は _day_json が日付別(確定)を使う
+        if not api_rows:
+            continue                                   # api/v1 未配信/空＝判定不能＝触らない
+        api_have = _races_with_finish(api_rows)
+        fix = api_have - have                          # api/v1 に1着あり・今のKに1着無し＝修復対象
+        if not fix:
+            continue
+        api_by_race = {}
+        for r in api_rows:
+            api_by_race.setdefault((r.get("会場"), str(r.get("レース"))), []).append(r)
+        # 修復対象レースだけ api/v1 行で置換、それ以外の既存行はそのまま温存。
+        merged = [r for r in cur if (r.get("会場"), str(r.get("レース"))) not in fix]
+        for key in fix:
+            merged.extend(api_by_race.get(key, []))
+        path = f"data/k{yymmdd}.csv"
+        os.makedirs("data", exist_ok=True)
+        with open(path, "w", encoding="cp932", newline="", errors="replace") as f:
+            w = csv.DictWriter(f, fieldnames=KFILE_COLUMNS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(merged)
+        healed += 1
+        print(f"  [kfile-heal] {yymmdd}: 結果が空のレース {len(fix)}件を api/v1 日付別から修復 "
+              f"({sorted(f'{a}{b}R' for a, b in fix)})")
+    if healed:
+        print(f"  [kfile-heal] 修復 {healed}日")
+    return healed
+
+
 # ---- クロスチェック（CLI）: OpenAPI 由来 vs B-file 由来の (艇番→登番) 一致確認 ----
 def _bfile_entry(date_str):
     """data/b{yymmdd}.txt（fetch_range が保存）を parse して {race_id: {艇番: 登番}}。"""
@@ -764,6 +839,9 @@ if __name__ == "__main__":
     ap.add_argument("--bfile-heal", action="store_true",
                     help="--end から --days 日さかのぼり、出走表B-fileが結果K-fileと食い違う日を"
                          "api/v1 日付別から再生成して修復（日跨ぎ取り違えの後始末・一致日は温存）")
+    ap.add_argument("--kfile-heal", action="store_true",
+                    help="--end から --days 日さかのぼり、K-fileに結果が空のまま固定されたレースを"
+                         "api/v1 日付別から埋め直して修復（三国だけ結果が出ない等・確定済みは温存）")
     ap.add_argument("--end", default=None,
                     help="--kfile-backfill / --bfile-heal の終端日 YYYYMMDD（既定=昨日）")
     ap.add_argument("--days", type=int, default=35,
@@ -788,6 +866,10 @@ if __name__ == "__main__":
         end = (args.end.replace("-", "") if args.end
                else (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y%m%d"))
         heal_bfiles(end, days=args.days)
+    elif getattr(args, "kfile_heal", False):
+        end = (args.end.replace("-", "") if args.end
+               else (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y%m%d"))
+        heal_kfiles(end, days=args.days)
     elif getattr(args, "kfile_fallback", False):
         write_kfile_fallback(d, force=args.force,
                              today_ymd=datetime.date.today().strftime("%Y%m%d"))

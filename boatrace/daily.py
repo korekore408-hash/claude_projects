@@ -159,6 +159,13 @@ def main():
     if today == datetime.date.today():
         run_optional(["fetch_openapi.py", "--bfile-heal",
                       "--end", prev.strftime("%Y%m%d"), "--days", "7"])
+    # 2e. K-file（結果）修復: K-fileに「結果が空のまま固定された」レース（生成時まだ発走前/未確定
+    #     だった開催場が status=K0・着順空で焼かれ、以後 write_kfile_fallback の既存スキップで固定）を
+    #     api/v1 日付別(確定)から当該レースだけ埋め直す。例: 前々日の三国だけ着順・配当が出ず
+    #     アプリで更新できない症状の後始末（確定済みレース・真の中止は温存＝冪等）。
+    if today == datetime.date.today():
+        run_optional(["fetch_openapi.py", "--kfile-heal",
+                      "--end", prev.strftime("%Y%m%d"), "--days", "7"])
     # 3. 特徴量（全期間 as-of 再計算）
     run(["features_player_history.py"])
     # 当日の気象は「後で反映する」方針＝中立化（未反映）。場の荒れ度は構造的なので残す。
