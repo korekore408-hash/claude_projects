@@ -2052,10 +2052,29 @@ function refreshPreviews(){
 // 公式(boatrace.jp/od2)が仕様変更で結果を返さなくなっても、当日の着順・配当を復活させる
 // 恒久フォールバック。previews(展示)と同じ流儀でクライアント直読み＝CI/KV/公式に非依存。
 // update.json(公式/KV)で既に結果があるレースには触れない＝本物優先。CORS 許可済み。
-const RESULTS_URL='https://boatraceopenapi.github.io/results/v2/today.json';
+const RESULTS_URL='https://boatraceopenapi.github.io/results/v2/today.json';   // 旧v2(2026-12-02で凍結)。api/v1失敗時の保険にだけ残す。
+const API_V1_TODAY='https://boatraceopenapi.github.io/api/v1/today.json';
+// api/v1 日付別(確定)ファイルのURL。過去日の結果はこちらが現行・非凍結の正解。
+function apiV1DatedURL(day){ const y=day.slice(0,4); return 'https://boatraceopenapi.github.io/api/v1/'+y+'/'+day.replace(/-/g,'')+'.json'; }
+// api/v1(入れ子: programs.stadiums.N.races.M.result)を旧 results/v2 のフラット形 {results:[...]} へ変換。
+// 既存の rsToResult/applyResultsFeed をそのまま再利用するための写像。payouts は amount→payout 名に合わせる。
+function apiV1ToV2Results(j){
+  const out=[]; const st=(j&&j.programs&&j.programs.stadiums)||{};
+  Object.values(st).forEach(sv=>{ const rs=(sv&&sv.races)||{};
+    Object.values(rs).forEach(race=>{ if(!race)return; const res=race.result; if(!res)return;
+      const rl=Object.values(res.racers||{}); if(!rl.length)return;                 // 結果なし(レース前)は飛ばす
+      const boats=rl.map(r=>({racer_boat_number:r.entry_number,racer_place_number:r.place_number,racer_start_timing:r.start_timing}));
+      const pay={}; Object.keys(res.payouts||{}).forEach(k=>{ pay[k]=(res.payouts[k]||[]).map(e=>({payout:e.amount})); });
+      out.push({race_stadium_number:race.stadium_number,race_number:race.race_number,race_date:race.date,
+                race_technique_number:res.technique_number,boats:boats,payouts:pay});
+    });});
+  return {results:out};
+}
 const KIMARITE=[null,'逃げ','差し','まくり','まくり差し','抜き','恵まれ'];   // race_technique_number 1..6
+// 当日の結果フィード: api/v1 today.json(現行)を優先、失敗時のみ旧v2(凍結)にフォールバック。
 function fetchResults(){
-  return fetch(RESULTS_URL,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.json();});
+  return fetch(API_V1_TODAY,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.json();}).then(apiV1ToV2Results)
+    .catch(()=>fetch(RESULTS_URL,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.json();}));
 }
 // results の1レース → {fin:[枠1..6の着],order,km,po2,po3,po2f,fly}（applyUpd と同じ形）。1着未確定なら null。
 function rsToResult(rs){
@@ -2105,7 +2124,10 @@ function loadPastResults(){
   const days=(D.labels||[]).map(l=>l[1]).filter(d=>d&&d!==D.base);
   if(!days.length)return Promise.resolve(0);
   return Promise.all(days.map(day=>
-    fetch(resultsDatedURL(day),{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.json();})
+    // 過去日は api/v1 日付別(現行・非凍結)を優先、失敗時のみ旧v2(凍結)日付別にフォールバック。
+    // これで焼き込みに結果が無い過去日レース（例: 前々日の三国）をブラウザ側で自己補完できる。
+    fetch(apiV1DatedURL(day),{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.json();}).then(apiV1ToV2Results)
+      .catch(()=>fetch(resultsDatedURL(day),{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.json();}))
       .then(rj=>applyResultsFeed(rj,day)).catch(()=>0)
   )).then(ns=>ns.reduce((a,b)=>a+b,0));
 }
