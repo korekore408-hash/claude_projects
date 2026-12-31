@@ -3050,8 +3050,9 @@ function heldFBadge(r,w){const n=r&&r.fh?r.fh[w]:null;
 //   実測検証: 評価6の艇は2連対38.6%・3連対54.7%（全体より明確に上・2連率は弱シグナルなので差は緩やか）。
 // ※モーター3連率は公式番組表に無いため不使用（取得元は公式サイトの出走表ページ）。展示は発走直前(r.ex)が来たら±1補正。
 function motorEval(r,w){
-  const mt=(r&&r.mt)?r.mt[w]:null;
-  if(mt==null||!(mt>0))return null;                      // 2連率不明＝評価なし
+  const mt=(r&&r.mt&&r.mt[w]!=null)?r.mt[w]:null;
+  if(mt==null)return null;                               // データ構造自体なし＝バッジなし
+  if(!(mt>0))return {score:0,mt:0,note:'',nd:true};      // 2連率0＝新機/節データ不足（評価不能・明示表示）
   let sc = mt>=48?6 : mt>=40?5 : mt>=35?4 : mt>=30?3 : mt>=23?2 : 1;
   let note='';
   if(r.ex&&r.ex.time){                                   // 展示タイム（ライブ）を加味
@@ -3069,6 +3070,11 @@ function motorEval(r,w){
 // モーター評価バッジ（1着確率の各艇に表示）。6=最高を強い緑、低いほど地味。
 function motorBadge(r,w){
   const me=motorEval(r,w); if(!me)return '';
+  if(me.nd){                                             // 2連率データなし（新機・節データ不足）＝評価不能。隠さず明示。
+    const c='#6b7280';
+    return '<span class="motb" style="color:'+c+';border-color:'+c+'44" title="モーター2連率データなし（新機・節初日・交換直後などで2連率が未計上）。評価不能のため参考外。">'
+      +'<span class="motg">⚙</span>–</span>';
+  }
   const C={6:'#2fd79b',5:'#43c59e',4:'#5b9bd5',3:'#8a94a6',2:'#7e8796',1:'#9a6b6b'};
   const c=C[me.score];
   return '<span class="motb" style="color:'+c+';border-color:'+c+'44" title="モーター評価 '+me.score+'/6（6が最高）'
@@ -4403,7 +4409,8 @@ function tenjiSweep(){
   D.races.forEach(r=>{
     if(r.d!==D.base||hasResult(r))return;
     const mn=raceMin(r); if(mn==null)return;
-    if(mn<=40&&mn>=-10)targets.push(r);
+    // 締切40分前〜締切後15分は展示を掃き取り（ナイター等で締切直後も展示が出るよう下限を拡張）。
+    if(mn<=40&&mn>=-15)targets.push(r);
   });
   if(sel!=null){const r=dayRaces()[sel];
     if(r&&r.d===D.base&&!hasResult(r)&&targets.indexOf(r)<0)targets.push(r);}
@@ -4615,14 +4622,18 @@ function render(){
     document.querySelector('.back').onclick=()=>{sel=null;backY=listY;render();};
     const _pv=document.querySelector('.pnav.prev'); if(_pv&&!_pv.disabled)_pv.onclick=()=>{sel--;render();};
     const _nx=document.querySelector('.pnav.next'); if(_nx&&!_nx.disabled)_nx.onclick=()=>{sel++;render();};
-    // 詳細を開いたら、そのレースを公式から即取得（締切後は結果・締切前は展示。展示90秒/結果40秒スロットル）。
+    // 詳細を開いたら、そのレースを公式から即取得（展示90秒/結果40秒スロットル）。
     const dr=dayRaces()[sel];
-    if(IS_CLOUD&&dr&&dr.d===D.base&&!(hasResult(dr)&&hasPayout(dr))){
-      const mn=raceMin(dr), fn=(mn!=null&&mn<=-2)?resultFetch:tenjiFetch;
-      fn(dr).then(ch=>{ if(ch&&sel!=null&&dayRaces()[sel]===dr)rerenderKeepScroll(); });
-      // 鉄板は実オッズも即取得（見送り判定）。締切後は不要。
-      if(isTetsu(dr)&&!(mn!=null&&mn<=-2))
-        oddsFetch(dr).then(ch=>{ if(ch&&sel!=null&&dayRaces()[sel]===dr)rerenderKeepScroll(); });
+    if(IS_CLOUD&&dr&&dr.d===D.base){
+      const mn=raceMin(dr);
+      const jobs=[];
+      // 展示が未取得なら締切前後を問わず取得（ナイター等で締切後に開いても展示を表示）。
+      if(!hasEx(dr)) jobs.push(tenjiFetch(dr));
+      // 締切後で結果/配当が未確定なら結果も取得。
+      if(mn!=null&&mn<=-2&&!(hasResult(dr)&&hasPayout(dr))) jobs.push(resultFetch(dr));
+      // 鉄板は締切前なら実オッズも取得（見送り判定）。
+      if(isTetsu(dr)&&!(mn!=null&&mn<=-2)) jobs.push(oddsFetch(dr));
+      if(jobs.length) Promise.all(jobs).then(a=>{ if(a.some(x=>x)&&sel!=null&&dayRaces()[sel]===dr)rerenderKeepScroll(); });
     }
   }
 }
